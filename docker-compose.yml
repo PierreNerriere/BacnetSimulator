@@ -1,0 +1,22 @@
+# Lancement du simulateur BACnet/IP.
+#
+# network_mode: host est recommande : BACnet/IP repose sur des broadcasts UDP
+# (Who-Is/I-Am, BBMD) que Docker ne propage pas via une simple redirection de ports.
+# Sur un hote ou le mode host n'est pas disponible (ex. Docker Desktop), retirer
+# network_mode et utiliser "ports" ci-dessous : le trafic unicast (ReadProperty,
+# WriteProperty, client fourni) fonctionnera, mais pas les broadcasts.
+services:
+  bacnet-simulator:
+    build: .
+    image: bacnet-simulator:latest
+    container_name: bacnet-simulator
+    network_mode: host
+    # Alternative sans mode host (unicast uniquement) :
+    # ports:
+    #   - "47808:47808/udp"
+    #   - "8080:8080/tcp"
+    # Pour utiliser un fichier de configuration :
+    # command: ["--config", "/config/config.json", "--web", "--web-address", "0.0.0.0:8080"]
+    # volumes:
+    #   - ./examples:/config:ro
+    restart: unless-stopped

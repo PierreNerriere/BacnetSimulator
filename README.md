@@ -47,6 +47,28 @@ poetry run bacnet-simulator --config examples/config.example.json
 
 Options : `--address 0.0.0.0:47808`, `--instance 1234`, `--name MonDevice`, `--web` / `--web-address 127.0.0.1:8080`, `-v` (debug).
 
+## Docker
+
+Un `Dockerfile` est fourni à la racine du dépôt. L'image embarque le simulateur (lancement par défaut : device de démo sur `0.0.0.0:47808` avec l'interface web sur `0.0.0.0:8080`) :
+
+```bash
+docker build -t bacnet-simulator .
+docker run --rm --network host bacnet-simulator
+```
+
+Le **mode réseau host** (`--network host`) est recommandé car BACnet/IP repose sur des broadcasts UDP (Who-Is/I-Am, BBMD) que Docker ne propage pas via une simple redirection de ports. Sans mode host, seul le trafic unicast fonctionne :
+
+```bash
+docker run --rm -p 47808:47808/udp -p 8080:8080/tcp bacnet-simulator
+```
+
+`docker compose up` fait la même chose (voir `docker-compose.yml`). Pour lancer avec une configuration ou d'autres options, surchargez la commande :
+
+```bash
+docker run --rm --network host -v "$PWD/examples:/config:ro" bacnet-simulator \
+    --config /config/config.example.json --web --web-address 0.0.0.0:8080
+```
+
 ## Interface web
 
 L'option `--web` lance en plus une **interface web** pour visualiser et modifier les valeurs des objets (bibliothèque standard uniquement, aucune dépendance supplémentaire) :
