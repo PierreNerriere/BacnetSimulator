@@ -4,6 +4,7 @@ import asyncio
 import socket
 import unittest
 
+from bacpypes3.apdu import Error
 from bacpypes3.ipv4.app import BBMDApplication, NormalApplication
 from bacpypes3.ipv4.bvll import (
     LPCI,
@@ -274,6 +275,110 @@ class SimulatorIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0.4)
         self.assertTrue(scm.queue.empty())
+
+    async def test_cov_subscription_cap_rejects_new_subscriptions(self) -> None:
+        self.sim.app.max_cov_subscriptions_per_object = 2
+        scm1 = self.client.change_of_value(
+            self.target,
+            ObjectIdentifier("analogValue:1"),
+            subscriber_process_identifier=1,
+            issue_confirmed_notifications=False,
+            lifetime=60,
+        )
+        scm2 = self.client.change_of_value(
+            self.target,
+            ObjectIdentifier("analogValue:1"),
+            subscriber_process_identifier=2,
+            issue_confirmed_notifications=False,
+            lifetime=60,
+        )
+        async with scm1, scm2:
+            with self.assertRaises(Error):
+                async with self.client.change_of_value(
+                    self.target,
+                    ObjectIdentifier("analogValue:1"),
+                    subscriber_process_identifier=3,
+                    issue_confirmed_notifications=False,
+                    lifetime=60,
+                ):
+                    pass
+
+    async def test_cov_subscription_cap_allows_renewal_and_cancel(self) -> None:
+        self.sim.app.max_cov_subscriptions_per_object = 1
+        scm = self.client.change_of_value(
+            self.target,
+            ObjectIdentifier("analogValue:1"),
+            subscriber_process_identifier=1,
+            issue_confirmed_notifications=False,
+            lifetime=60,
+        )
+        async with scm:
+            await _next_present_value(scm)
+            # renouvellement de la meme souscription: accepte meme au plafond
+            await scm.refresh_subscription()
+        # apres desabonnement, une nouvelle souscription est acceptee
+        async with self.client.change_of_value(
+            self.target,
+            ObjectIdentifier("analogValue:1"),
+            subscriber_process_identifier=2,
+            issue_confirmed_notifications=False,
+            lifetime=60,
+        ) as scm2:
+            await _next_present_value(scm2)
+
+    async def test_cov_subscription_total_cap(self) -> None:
+        self.sim.app.max_cov_subscriptions_total = 2
+        scm1 = self.client.change_of_value(
+            self.target,
+            ObjectIdentifier("analogValue:1"),
+            subscriber_process_identifier=1,
+            issue_confirmed_notifications=False,
+            lifetime=60,
+        )
+        scm2 = self.client.change_of_value(
+            self.target,
+            ObjectIdentifier("analogValue:2"),
+            subscriber_process_identifier=2,
+            issue_confirmed_notifications=False,
+            lifetime=60,
+        )
+        async with scm1, scm2:
+            with self.assertRaises(Error):
+                async with self.client.change_of_value(
+                    self.target,
+                    ObjectIdentifier("binaryValue:1"),
+                    subscriber_process_identifier=3,
+                    issue_confirmed_notifications=False,
+                    lifetime=60,
+                ):
+                    pass
+
+    async def test_dead_cov_subscriber_cancelled_after_request_expiry(self) -> None:
+        other_port = _free_port()
+        other = NormalApplication(
+            _client_device(), IPv4Address(f"127.0.0.1:{other_port}")
+        )
+        try:
+            scm = other.change_of_value(
+                self.target,
+                ObjectIdentifier("analogValue:2"),
+                subscriber_process_identifier=9,
+                issue_confirmed_notifications=True,
+                lifetime=0,
+            )
+            await scm.__aenter__()
+        finally:
+            other.close()  # l'abonne "meurt" sans acquitter les notifications
+        await asyncio.sleep(0.5)  # ticks d'animation -> notifications en attente
+        app = self.sim.app
+        obj_id = ObjectIdentifier("analogValue:2")
+        self.assertIn(obj_id, app._cov_detections)
+        self.assertEqual(len(app._cov_detections[obj_id].cov_subscriptions), 1)
+        app.expire_stale_requests(0)
+        await asyncio.sleep(0.1)
+        detection = app._cov_detections.get(obj_id)
+        self.assertTrue(detection is None or not detection.cov_subscriptions)
+
     async def test_normal_mode_is_not_bbmd(self) -> None:
         self.assertIsInstance(self.sim.app, NormalApplication)
         self.assertFalse(hasattr(self.sim.app, "bbmd"))
