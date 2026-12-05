@@ -7,7 +7,7 @@ Le simulateur héberge un objet `Device` et une liste d'objets BACnet (AI, AO, A
 - **Who-Is / I-Am** (broadcast et unicast)
 - **ReadProperty** / **ReadPropertyMultiple**
 - **WriteProperty** / **WritePropertyMultiple** (les objets `*Value` et `*Output` sont écrivables, avec priorités pour les sorties)
-- **SubscribeCOV** : notifications COV (confirmees ou non) envoyees a chaque changement de `presentValue` (animation ou ecriture externe) ; une notification initiale est envoyee des la souscription.
+- **SubscribeCOV** : notifications COV (confirmees ou non) envoyees a chaque changement de `presentValue` (animation ou ecriture externe) ; une notification initiale est envoyee des la souscription. Limites : 16 souscriptions par objet et 64 au total (au-dela, le device repond `resources: busy`) ; une souscription dont les notifications confirmees ne recoivent plus de reponse est annulee automatiquement.
 - **BBMD** (Annex J) en option : table de distribution de broadcast (BDT), table de devices étrangers (FDT) et transfert des broadcasts entre sous-réseaux
 
 ## Installation

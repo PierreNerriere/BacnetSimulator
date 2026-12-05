@@ -4,8 +4,11 @@ import asyncio
 import concurrent.futures
 import logging
 import time
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from bacpypes3.apdu import ConfirmedRequestPDU
+from bacpypes3.errors import ExecutionError
 from bacpypes3.ipv4.app import BBMDApplication, NormalApplication
 from bacpypes3.local.device import DeviceObject
 from bacpypes3.object import Object
@@ -27,6 +30,124 @@ from .webui import WebUI
 _log = logging.getLogger("bacnet_simulator")
 
 
+class _RequestExpired(Exception):
+    """Levee sur une requete confirmee dont la reponse n'est jamais arrivee."""
+
+
+class _CovSubscriptionCapMixin:
+    """Protections contre l'accumulation de souscriptions COV mortes.
+
+    Une souscription avec lifetime=0 est permanente : si l'abonne disparait
+    sans se desabonner, bacpypes3 la conserve indefiniment et chaque tick
+    d'animation envoie une notification a chaque souscription, vivante ou
+    morte. Pire, bacpypes3 n'a aucun timeout sur les requetes confirmees :
+    la future d'une notification envoyee a un abonne mort ne se termine
+    jamais et la liste interne des requetes en attente croit sans limite,
+    ce qui fait saturer le CPU apres quelques heures. On borne donc :
+    - le nombre de souscriptions COV (par objet et au total) ;
+    - les requetes en attente, expirees apres ``pending_request_timeout`` ;
+    - une souscription dont la notification confirmee expire est annulee.
+    Le renouvellement d'une souscription existante et l'annulation
+    explicite restent toujours acceptes.
+    """
+
+    max_cov_subscriptions_per_object = 16
+    max_cov_subscriptions_total = 64
+    pending_request_timeout = 30.0
+    # borne < 256 : au-dela, tous les invoke IDs (mod 256) sont pris et la
+    # boucle d'allocation d'invoke ID de bacpypes3 ne termine jamais
+    max_pending_requests_per_destination = 64
+
+    async def do_SubscribeCOVRequest(self, apdu) -> None:
+        cancel = apdu.issueConfirmedNotifications is None and apdu.lifetime is None
+        if not cancel:
+            detections = getattr(self, "_cov_detections", {})
+            detection = detections.get(apdu.monitoredObjectIdentifier)
+            subscriptions = detection.cov_subscriptions if detection else []
+            total = sum(len(det.cov_subscriptions) for det in detections.values())
+            renewed = any(
+                cov.client_addr == apdu.pduSource
+                and cov.proc_id == apdu.subscriberProcessIdentifier
+                for cov in subscriptions
+            )
+            if not renewed and (
+                len(subscriptions) >= self.max_cov_subscriptions_per_object
+                or total >= self.max_cov_subscriptions_total
+            ):
+                raise ExecutionError(errorClass="resources", errorCode="busy")
+        await super().do_SubscribeCOVRequest(apdu)
+
+    def request(self, apdu):  # type: ignore[override]
+        future = super().request(apdu)
+        if isinstance(apdu, ConfirmedRequestPDU) and not future.done():
+            pending = getattr(self, "_pending_requests", None)
+            if pending is None:
+                pending = self._pending_requests = []
+            pending.append((future, asyncio.get_running_loop().time()))
+            self._bound_pending_requests(apdu.pduDestination)
+        return future
+
+    def _bound_pending_requests(self, destination) -> None:
+        """Expire les requetes en attente en trop vers cette destination.
+
+        bacpypes3 n'a pas de timeout : vers un abonne mort, la liste interne
+        des requetes en attente croit sans limite et chaque envoi en coute
+        O(taille de la liste), ce qui sature le CPU. On la borne ici, dans
+        request(), pour que la boucle reste reactive meme en cas de saturation.
+        """
+        entries = getattr(self, "_requests", {}).get(destination)
+        if not entries:
+            return
+        excess = len(entries) - self.max_pending_requests_per_destination
+        if excess > 0:
+            for _apdu, oldest in entries[:excess]:
+                if not oldest.done():
+                    oldest.set_exception(_RequestExpired())
+
+    def cov_notification(self, cov, apdu) -> None:
+        future = self.request(apdu)
+        if future is not None:
+            future.add_done_callback(partial(self._cov_notification_done, cov))
+
+    def _cov_notification_done(self, cov, future) -> None:
+        if future.cancelled():
+            return
+        if not isinstance(future.exception(), _RequestExpired):
+            return
+        # l'abonne ne repond plus : on abandonne sa souscription si active
+        for detection in getattr(self, "_cov_detections", {}).values():
+            if cov in detection.cov_subscriptions:
+                self.cancel_subscription(cov)
+                return
+
+    def expire_stale_requests(self, max_age: float) -> int:
+        """Expire les requetes confirmees sans reponse depuis plus de max_age s."""
+        pending = getattr(self, "_pending_requests", None)
+        if not pending:
+            return 0
+        now = asyncio.get_running_loop().time()
+        expired = 0
+        kept = []
+        for future, created in pending:
+            if future.done():
+                continue
+            if now - created > max_age:
+                future.set_exception(_RequestExpired())
+                expired += 1
+            else:
+                kept.append((future, created))
+        self._pending_requests = kept
+        return expired
+
+
+class SimulatorNormalApplication(_CovSubscriptionCapMixin, NormalApplication):
+    pass
+
+
+class SimulatorBBMDApplication(_CovSubscriptionCapMixin, BBMDApplication):
+    pass
+
+
 class BacnetSimulator:
     """Un device BACnet/IP qui heberge des objets animes."""
 
@@ -38,6 +159,8 @@ class BacnetSimulator:
         self.device_object: Optional[DeviceObject] = None
         self.objects: List[Tuple[object, Object]] = []
         self._update_task: Optional[asyncio.Task] = None
+        self._maintenance_task: Optional[asyncio.Task] = None
+        self._maintenance_interval = 10.0
         self._start_time: float = 0.0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._web_address = web_address
@@ -58,11 +181,11 @@ class BacnetSimulator:
         )
         bind_address = IPv4Address(dev.bind_address)
         if self.config.bbmd.enabled:
-            self.app = BBMDApplication(self.device_object, bind_address)
+            self.app = SimulatorBBMDApplication(self.device_object, bind_address)
             for peer in self.config.bbmd.peers:
                 self.app.add_peer(IPv4Address(peer))
         else:
-            self.app = NormalApplication(self.device_object, bind_address)
+            self.app = SimulatorNormalApplication(self.device_object, bind_address)
         broadcast = apply_broadcast_address(self.app, dev.bind_address, dev.broadcast_address)
         for obj_cfg in self.config.objects:
             obj = build_object(obj_cfg)
@@ -71,6 +194,7 @@ class BacnetSimulator:
         self._start_time = time.monotonic()
         self._loop = asyncio.get_running_loop()
         self._update_task = asyncio.create_task(self._update_loop())
+        self._maintenance_task = asyncio.create_task(self._maintenance_loop())
         if self._web_address:
             host, _, port = self._web_address.rpartition(":")
             self._web = WebUI(self, host or "127.0.0.1", int(port))
@@ -97,6 +221,16 @@ class BacnetSimulator:
         while True:
             self.update_once()
             await asyncio.sleep(interval)
+
+    async def _maintenance_loop(self) -> None:
+        """Expire les requetes confirmees sans reponse (abonne COV mort, etc.)."""
+        while True:
+            await asyncio.sleep(self._maintenance_interval)
+            app = self.app
+            if app is not None and isinstance(app, _CovSubscriptionCapMixin):
+                expired = app.expire_stale_requests(app.pending_request_timeout)
+                if expired:
+                    _log.info("requetes en attente expirees: %d", expired)
 
     def update_once(self) -> None:
         """Applique les animations a l'instant courant (utile pour les tests)."""
@@ -253,6 +387,13 @@ class BacnetSimulator:
             except asyncio.CancelledError:
                 pass
             self._update_task = None
+        if self._maintenance_task is not None:
+            self._maintenance_task.cancel()
+            try:
+                await self._maintenance_task
+            except asyncio.CancelledError:
+                pass
+            self._maintenance_task = None
         if self.app is not None:
             self.app.close()
             self.app = None
