@@ -1,0 +1,23 @@
+version = 1
+revision = 5
+requires-python = ">=3.10, <4.0"
+
+[[package]]
+name = "bacnet-simulator"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "bacpypes3" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "bacpypes3", specifier = ">=0.1.0,<1.0.0" }]
+
+[[package]]
+name = "bacpypes3"
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/71/0c/9548109ac19728fc8eb09aeb160d0389ad9a97a792029936a5e946e1f292/bacpypes3-0.1.1.tar.gz", hash = "sha256:464df5b7456916c3ca3d05f941b1baf68cd5669fa268a3817e6aa8a94904f5ea", size = 279871, upload-time = "2026-12-02T14:46:35.286Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d5/d4/c3d8c472ad8c97f773e1f76f1f23d07ddd4173c46cd997f40a99d3619b5c/bacpypes3-0.1.1-py3-none-any.whl", hash = "sha256:61a263001e7233c87502fdd01ec781b2b55ec567215f71917b11deb674cad9ee", size = 310072, upload-time = "2026-12-02T14:46:33.834Z" },
+]
